@@ -1,275 +1,202 @@
-import { ValidationResult, ValidationRule, ApiResponse } from '../types/validation';
-import { OpenAPISpec, SchemaObject } from '../types/index';
+import { OpenAPIV3 } from 'openapi-types';
+import { ValidationOptions, ValidationResult, ValidationError, ValidationWarning, ValidationMetadata } from '../types/validation.js';
 
 export class ResponseValidator {
-  private spec: OpenAPISpec;
-  private customRules: ValidationRule[];
+  private options: ValidationOptions;
 
-  constructor(spec: OpenAPISpec, customRules: ValidationRule[] = []) {
-    this.spec = spec;
-    this.customRules = customRules;
+  constructor(options: ValidationOptions = {}) {
+    this.options = {
+      strict: true,
+      allowAdditionalProperties: false,
+      validateResponseTime: true,
+      maxResponseTime: 5000,
+      ...options
+    };
   }
 
-  async validate(response: ApiResponse, endpoint: string, method: string): Promise<ValidationResult> {
-    const errors: string[] = [];
-    const warnings: string[] = [];
+  async validateResponse(
+    response: any,
+    schema: OpenAPIV3.ResponseObject,
+    metadata: Partial<ValidationMetadata> = {}
+  ): Promise<ValidationResult> {
+    const startTime = Date.now();
+    const errors: ValidationError[] = [];
+    const warnings: ValidationWarning[] = [];
+    const rulesApplied: string[] = [];
 
     try {
       // Validate status code
-      const statusValidation = this.validateStatusCode(response, endpoint, method);
-      if (!statusValidation.isValid) {
-        errors.push(...statusValidation.errors);
+      if (metadata.statusCode) {
+        this.validateStatusCode(metadata.statusCode, errors);
+        rulesApplied.push('status-code');
       }
 
-      // Validate response schema
-      const schemaValidation = await this.validateResponseSchema(response, endpoint, method);
-      if (!schemaValidation.isValid) {
-        errors.push(...schemaValidation.errors);
+      // Validate response time
+      if (this.options.validateResponseTime && metadata.responseTime) {
+        this.validateResponseTime(metadata.responseTime, warnings);
+        rulesApplied.push('response-time');
       }
-      warnings.push(...schemaValidation.warnings);
 
-      // Apply custom rules
-      const customValidation = await this.applyCustomRules(response, endpoint, method);
-      if (!customValidation.isValid) {
-        errors.push(...customValidation.errors);
+      // Validate content type
+      if (metadata.contentType && schema.content) {
+        this.validateContentType(metadata.contentType, schema.content, errors);
+        rulesApplied.push('content-type');
       }
-      warnings.push(...customValidation.warnings);
+
+      // Validate response body against schema
+      if (schema.content && response) {
+        await this.validateResponseBody(response, schema.content, errors, warnings);
+        rulesApplied.push('response-body');
+      }
+
+      const validationDuration = Date.now() - startTime;
 
       return {
-        isValid: errors.length === 0,
+        valid: errors.length === 0,
         errors,
         warnings,
-        endpoint,
-        method,
-        statusCode: response.status
+        metadata: {
+          ...metadata,
+          validationDuration,
+          rulesApplied,
+          statusCode: metadata.statusCode || 0
+        } as ValidationMetadata
       };
     } catch (error) {
-      return {
-        isValid: false,
-        errors: [`Validation failed with error: ${error instanceof Error ? error.message : 'Unknown error'}`],
-        warnings,
-        endpoint,
-        method,
-        statusCode: response.status
-      };
-    }
-  }
-
-  private validateStatusCode(response: ApiResponse, endpoint: string, method: string): ValidationResult {
-    const path = this.spec.paths?.[endpoint];
-    const operation = path?.[method.toLowerCase() as keyof typeof path];
-    
-    if (!operation) {
-      return {
-        isValid: false,
-        errors: [`No operation defined for ${method.toUpperCase()} ${endpoint} in OpenAPI spec`],
-        warnings: [],
-        endpoint,
-        method,
-        statusCode: response.status
-      };
-    }
-
-    const responses = operation.responses;
-    const statusStr = response.status.toString();
-    
-    if (!responses[statusStr] && !responses['default']) {
-      return {
-        isValid: false,
-        errors: [`Status code ${response.status} not defined in OpenAPI spec for ${method.toUpperCase()} ${endpoint}`],
-        warnings: [],
-        endpoint,
-        method,
-        statusCode: response.status
-      };
-    }
-
-    return {
-      isValid: true,
-      errors: [],
-      warnings: [],
-      endpoint,
-      method,
-      statusCode: response.status
-    };
-  }
-
-  private async validateResponseSchema(response: ApiResponse, endpoint: string, method: string): Promise<ValidationResult> {
-    const errors: string[] = [];
-    const warnings: string[] = [];
-    
-    try {
-      const path = this.spec.paths?.[endpoint];
-      const operation = path?.[method.toLowerCase() as keyof typeof path];
-      const statusStr = response.status.toString();
-      const responseSpec = operation?.responses?.[statusStr] || operation?.responses?.['default'];
-
-      if (!responseSpec) {
-        return {
-          isValid: true,
-          errors: [],
-          warnings: ['No response schema defined for validation'],
-          endpoint,
-          method,
-          statusCode: response.status
-        };
-      }
-
-      const content = responseSpec.content;
-      if (!content) {
-        // If no content is expected but we received data, warn about it
-        if (response.data && Object.keys(response.data).length > 0) {
-          warnings.push('Response contains data but no content schema is defined in spec');
-        }
-        return {
-          isValid: true,
-          errors: [],
-          warnings,
-          endpoint,
-          method,
-          statusCode: response.status
-        };
-      }
-
-      const contentType = response.headers?.['content-type'] || 'application/json';
-      const mediaType = this.findMediaType(content, contentType);
-      
-      if (!mediaType) {
-        errors.push(`Content type '${contentType}' not supported by API spec`);
-        return {
-          isValid: false,
-          errors,
-          warnings,
-          endpoint,
-          method,
-          statusCode: response.status
-        };
-      }
-
-      const schema = mediaType.schema;
-      if (schema) {
-        const schemaErrors = this.validateAgainstSchema(response.data, schema);
-        errors.push(...schemaErrors);
-      }
+      errors.push({
+        code: 'VALIDATION_ERROR',
+        message: `Validation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        severity: 'critical'
+      });
 
       return {
-        isValid: errors.length === 0,
+        valid: false,
         errors,
         warnings,
-        endpoint,
-        method,
-        statusCode: response.status
-      };
-    } catch (error) {
-      return {
-        isValid: false,
-        errors: [`Schema validation error: ${error instanceof Error ? error.message : 'Unknown error'}`],
-        warnings,
-        endpoint,
-        method,
-        statusCode: response.status
+        metadata: {
+          ...metadata,
+          validationDuration: Date.now() - startTime,
+          rulesApplied,
+          statusCode: metadata.statusCode || 0
+        } as ValidationMetadata
       };
     }
   }
 
-  private findMediaType(content: any, contentType: string) {
-    // Try exact match first
-    if (content[contentType]) {
-      return content[contentType];
-    }
-    
-    // Try without charset
-    const baseContentType = contentType.split(';')[0].trim();
-    if (content[baseContentType]) {
-      return content[baseContentType];
-    }
-    
-    // Fallback to application/json if available
-    if (content['application/json']) {
-      return content['application/json'];
-    }
-    
-    return null;
-  }
-
-  private validateAgainstSchema(data: any, schema: SchemaObject): string[] {
-    const errors: string[] = [];
-    
-    if (!data && schema.required) {
-      errors.push('Response body is required but not provided');
-      return errors;
-    }
-    
-    if (!data) {
-      return errors;
-    }
-
-    // Basic type validation
-    if (schema.type) {
-      const actualType = this.getDataType(data);
-      if (actualType !== schema.type) {
-        errors.push(`Expected type '${schema.type}' but got '${actualType}'`);
-      }
-    }
-
-    // Validate object properties
-    if (schema.type === 'object' && schema.properties) {
-      Object.entries(schema.properties).forEach(([prop, propSchema]) => {
-        if (schema.required?.includes(prop) && !(prop in data)) {
-          errors.push(`Required property '${prop}' is missing`);
-        }
-        
-        if (prop in data) {
-          const propErrors = this.validateAgainstSchema(data[prop], propSchema as SchemaObject);
-          errors.push(...propErrors.map(err => `Property '${prop}': ${err}`));
-        }
+  private validateStatusCode(statusCode: number, errors: ValidationError[]): void {
+    if (statusCode < 100 || statusCode > 599) {
+      errors.push({
+        code: 'INVALID_STATUS_CODE',
+        message: `Invalid HTTP status code: ${statusCode}`,
+        severity: 'error',
+        actual: statusCode
       });
     }
+  }
 
-    // Validate array items
-    if (schema.type === 'array' && Array.isArray(data) && schema.items) {
-      data.forEach((item, index) => {
-        const itemErrors = this.validateAgainstSchema(item, schema.items as SchemaObject);
-        errors.push(...itemErrors.map(err => `Item [${index}]: ${err}`));
+  private validateResponseTime(responseTime: number, warnings: ValidationWarning[]): void {
+    if (this.options.maxResponseTime && responseTime > this.options.maxResponseTime) {
+      warnings.push({
+        code: 'SLOW_RESPONSE',
+        message: `Response time ${responseTime}ms exceeds threshold ${this.options.maxResponseTime}ms`,
+        suggestion: 'Consider optimizing the endpoint performance'
       });
     }
-
-    return errors;
   }
 
-  private getDataType(data: any): string {
-    if (data === null) return 'null';
-    if (Array.isArray(data)) return 'array';
-    if (typeof data === 'object') return 'object';
-    return typeof data;
-  }
-
-  private async applyCustomRules(response: ApiResponse, endpoint: string, method: string): Promise<ValidationResult> {
-    const errors: string[] = [];
-    const warnings: string[] = [];
+  private validateContentType(
+    contentType: string,
+    contentSchema: { [media: string]: OpenAPIV3.MediaTypeObject },
+    errors: ValidationError[]
+  ): void {
+    const supportedTypes = Object.keys(contentSchema);
+    const actualType = contentType.split(';')[0].trim();
     
-    for (const rule of this.customRules) {
-      try {
-        const result = await rule.validate(response, { endpoint, method });
-        if (!result.isValid) {
-          if (rule.severity === 'error') {
-            errors.push(`Custom rule '${rule.name}': ${result.message}`);
-          } else {
-            warnings.push(`Custom rule '${rule.name}': ${result.message}`);
+    if (!supportedTypes.includes(actualType) && !supportedTypes.includes('*/*')) {
+      errors.push({
+        code: 'UNSUPPORTED_CONTENT_TYPE',
+        message: `Unsupported content type: ${actualType}`,
+        severity: 'error',
+        expected: supportedTypes,
+        actual: actualType
+      });
+    }
+  }
+
+  private async validateResponseBody(
+    responseBody: any,
+    contentSchema: { [media: string]: OpenAPIV3.MediaTypeObject },
+    errors: ValidationError[],
+    warnings: ValidationWarning[]
+  ): Promise<void> {
+    // Get the first available schema (simplified for now)
+    const mediaType = Object.values(contentSchema)[0];
+    if (!mediaType?.schema) {
+      warnings.push({
+        code: 'NO_SCHEMA',
+        message: 'No schema defined for response validation',
+        suggestion: 'Add a schema to the OpenAPI specification for better validation'
+      });
+      return;
+    }
+
+    // Basic schema validation (would integrate with a proper JSON schema validator)
+    await this.validateAgainstSchema(responseBody, mediaType.schema, errors, warnings);
+  }
+
+  private async validateAgainstSchema(
+    data: any,
+    schema: OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject,
+    errors: ValidationError[],
+    warnings: ValidationWarning[],
+    path: string = ''
+  ): Promise<void> {
+    // Simplified schema validation - in a real implementation,
+    // this would use a proper JSON schema validator like Ajv
+    if ('$ref' in schema) {
+      // Handle reference objects
+      warnings.push({
+        code: 'REFERENCE_NOT_RESOLVED',
+        message: `Schema reference not resolved: ${schema.$ref}`,
+        path,
+        suggestion: 'Ensure all schema references are properly resolved'
+      });
+      return;
+    }
+
+    if (schema.type === 'object' && typeof data === 'object' && data !== null) {
+      if (schema.required) {
+        for (const required of schema.required) {
+          if (!(required in data)) {
+            errors.push({
+              code: 'MISSING_REQUIRED_PROPERTY',
+              message: `Missing required property: ${required}`,
+              severity: 'error',
+              path: path ? `${path}.${required}` : required
+            });
           }
         }
-      } catch (error) {
-        errors.push(`Custom rule '${rule.name}' failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      }
+
+      if (!this.options.allowAdditionalProperties && schema.additionalProperties === false) {
+        const allowedProps = Object.keys(schema.properties || {});
+        const actualProps = Object.keys(data);
+        const additionalProps = actualProps.filter(prop => !allowedProps.includes(prop));
+        
+        if (additionalProps.length > 0) {
+          errors.push({
+            code: 'ADDITIONAL_PROPERTIES',
+            message: `Additional properties not allowed: ${additionalProps.join(', ')}`,
+            severity: 'error',
+            path,
+            actual: additionalProps
+          });
+        }
       }
     }
+  }
 
-    return {
-      isValid: errors.length === 0,
-      errors,
-      warnings,
-      endpoint,
-      method,
-      statusCode: response.status
-    };
+  updateOptions(options: Partial<ValidationOptions>): void {
+    this.options = { ...this.options, ...options };
   }
 }

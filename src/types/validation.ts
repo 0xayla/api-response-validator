@@ -1,41 +1,66 @@
-export interface ValidationRule {
-  name: string;
-  description?: string;
-  type: 'response' | 'header' | 'body' | 'status';
-  condition: ValidationCondition;
-  severity: 'error' | 'warning';
+export interface ValidationOptions {
+  strict?: boolean;
+  allowAdditionalProperties?: boolean;
+  validateResponseTime?: boolean;
+  maxResponseTime?: number;
+  customRules?: string[];
 }
 
-export interface ValidationCondition {
-  operator: 'equals' | 'not_equals' | 'contains' | 'not_contains' | 'matches' | 'range' | 'exists' | 'not_exists';
-  field?: string;
-  value?: any;
-  min?: number;
-  max?: number;
-  pattern?: string;
+export interface ValidationRule {
+  name: string;
+  description: string;
+  validate: (response: any, expected: any) => ValidationResult;
 }
 
 export interface ValidationResult {
-  rule: string;
-  passed: boolean;
-  severity: 'error' | 'warning';
+  valid: boolean;
+  errors: ValidationError[];
+  warnings: ValidationWarning[];
+  metadata: ValidationMetadata;
+}
+
+export interface ValidationError {
+  code: string;
   message: string;
-  field?: string;
-  actualValue?: any;
-  expectedValue?: any;
+  path?: string;
+  severity: 'error' | 'critical';
+  expected?: any;
+  actual?: any;
 }
 
-export interface CustomValidationConfig {
-  rules: ValidationRule[];
-  global?: {
-    timeout?: number;
-    retries?: number;
-    headers?: Record<string, string>;
-  };
+export interface ValidationWarning {
+  code: string;
+  message: string;
+  path?: string;
+  suggestion?: string;
 }
 
-export interface EndpointValidation {
+export interface ValidationMetadata {
+  responseTime?: number;
+  statusCode: number;
+  contentType?: string;
+  validationDuration: number;
+  rulesApplied: string[];
+}
+
+export interface EndpointValidationResult extends ValidationResult {
   endpoint: string;
   method: string;
-  rules: string[];
+  timestamp: string;
+}
+
+export interface BatchValidationResult {
+  totalEndpoints: number;
+  validEndpoints: number;
+  invalidEndpoints: number;
+  results: EndpointValidationResult[];
+  summary: ValidationSummary;
+}
+
+export interface ValidationSummary {
+  totalErrors: number;
+  totalWarnings: number;
+  averageResponseTime?: number;
+  slowestEndpoint?: string;
+  mostCommonErrors: Array<{ code: string; count: number }>;
 }
