@@ -1,17 +1,3 @@
-export interface ValidationOptions {
-  strict?: boolean;
-  allowAdditionalProperties?: boolean;
-  validateResponseTime?: boolean;
-  maxResponseTime?: number;
-  customRules?: string[];
-}
-
-export interface ValidationRule {
-  name: string;
-  description: string;
-  validate: (response: any, expected: any) => ValidationResult;
-}
-
 export interface ValidationResult {
   valid: boolean;
   errors: ValidationError[];
@@ -24,43 +10,65 @@ export interface ValidationError {
   message: string;
   path?: string;
   severity: 'error' | 'critical';
-  expected?: any;
-  actual?: any;
+  context?: Record<string, unknown>;
+  suggestion?: string;
 }
 
 export interface ValidationWarning {
   code: string;
   message: string;
   path?: string;
+  context?: Record<string, unknown>;
   suggestion?: string;
 }
 
 export interface ValidationMetadata {
-  responseTime?: number;
+  endpoint: string;
+  method: string;
   statusCode: number;
-  contentType?: string;
-  validationDuration: number;
+  responseTime: number;
+  timestamp: string;
+  validatedAt: Date;
+  specVersion?: string;
   rulesApplied: string[];
 }
 
-export interface EndpointValidationResult extends ValidationResult {
+export interface ValidationRule {
+  id: string;
+  name: string;
+  description: string;
+  severity: 'error' | 'warning' | 'info';
+  enabled: boolean;
+  condition: (response: unknown, context: ValidationContext) => boolean;
+  message: (context: ValidationContext) => string;
+}
+
+export interface ValidationContext {
   endpoint: string;
   method: string;
-  timestamp: string;
+  statusCode: number;
+  response: unknown;
+  headers: Record<string, string>;
+  spec?: unknown;
+  customRules?: ValidationRule[];
 }
 
-export interface BatchValidationResult {
-  totalEndpoints: number;
-  validEndpoints: number;
-  invalidEndpoints: number;
-  results: EndpointValidationResult[];
-  summary: ValidationSummary;
+export interface ValidationOptions {
+  strictMode: boolean;
+  allowAdditionalProperties: boolean;
+  validateExamples: boolean;
+  ignoreWarnings: boolean;
+  customRules: ValidationRule[];
+  timeout: number;
 }
 
-export interface ValidationSummary {
-  totalErrors: number;
-  totalWarnings: number;
-  averageResponseTime?: number;
-  slowestEndpoint?: string;
-  mostCommonErrors: Array<{ code: string; count: number }>;
+export type ValidationSeverity = 'error' | 'warning' | 'info' | 'critical';
+
+export interface ValidationStats {
+  totalValidations: number;
+  passed: number;
+  failed: number;
+  warnings: number;
+  duration: number;
+  averageResponseTime: number;
 }
