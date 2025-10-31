@@ -1,2 +1,2 @@
-export { validateCommand } from './validate';
-export { batchCommand } from './batch';
+export { createValidateCommand } from './validate';
+export { createBatchCommand } from './batch';
