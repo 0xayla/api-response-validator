@@ -1,172 +1,309 @@
-import { ValidationResult, ValidationError, ValidationWarning, ValidationContext, ValidationOptions, ValidationMetadata } from '../types/validation.ts';
-import { OpenAPISpec } from '../types/index.ts';
+import { Response } from '../http/types';
+import { ValidationRule, ValidationResult, ValidationError } from '../types/validation';
+import { OpenAPISpec } from '../parsers/openapi-parser';
 
 export class ResponseValidator {
-  private spec?: OpenAPISpec;
-  private options: ValidationOptions;
+  private spec: OpenAPISpec;
+  private customRules: ValidationRule[];
 
-  constructor(spec?: OpenAPISpec, options: Partial<ValidationOptions> = {}) {
+  constructor(spec: OpenAPISpec, customRules: ValidationRule[] = []) {
     this.spec = spec;
-    this.options = {
-      strictMode: false,
-      allowAdditionalProperties: true,
-      validateExamples: false,
-      ignoreWarnings: false,
-      customRules: [],
-      timeout: 30000,
-      ...options
-    };
+    this.customRules = customRules;
   }
 
-  async validate(context: ValidationContext): Promise<ValidationResult> {
-    const startTime = Date.now();
+  async validate(response: Response, endpoint: string, method: string): Promise<ValidationResult> {
     const errors: ValidationError[] = [];
-    const warnings: ValidationWarning[] = [];
-    const rulesApplied: string[] = [];
-
+    
     try {
-      // Validate against OpenAPI spec if available
-      if (this.spec) {
-        const specErrors = await this.validateAgainstSpec(context);
-        errors.push(...specErrors.errors);
-        warnings.push(...specErrors.warnings);
-        rulesApplied.push('openapi-spec');
-      }
+      // Validate against OpenAPI spec
+      const specErrors = await this.validateAgainstSpec(response, endpoint, method);
+      errors.push(...specErrors);
 
-      // Apply custom validation rules
-      if (this.options.customRules.length > 0) {
-        const customErrors = this.validateWithCustomRules(context);
-        errors.push(...customErrors.errors);
-        warnings.push(...customErrors.warnings);
-        rulesApplied.push(...this.options.customRules.map(rule => rule.id));
-      }
-
-      // Basic response structure validation
-      const structureErrors = this.validateResponseStructure(context);
-      errors.push(...structureErrors.errors);
-      warnings.push(...structureErrors.warnings);
-      rulesApplied.push('response-structure');
-
-      const metadata: ValidationMetadata = {
-        endpoint: context.endpoint,
-        method: context.method,
-        statusCode: context.statusCode,
-        responseTime: Date.now() - startTime,
-        timestamp: new Date().toISOString(),
-        validatedAt: new Date(),
-        specVersion: this.spec?.openapi,
-        rulesApplied
-      };
+      // Validate against custom rules
+      const customErrors = await this.validateCustomRules(response, endpoint, method);
+      errors.push(...customErrors);
 
       return {
-        valid: errors.length === 0,
+        isValid: errors.length === 0,
         errors,
-        warnings: this.options.ignoreWarnings ? [] : warnings,
-        metadata
+        endpoint,
+        method,
+        statusCode: response.status,
+        timestamp: new Date().toISOString()
       };
     } catch (error) {
-      const validationError: ValidationError = {
-        code: 'VALIDATION_ERROR',
+      errors.push({
+        type: 'validation_error',
         message: `Validation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        severity: 'critical',
-        context: { error: String(error) }
-      };
+        path: endpoint,
+        expected: 'valid response',
+        actual: 'validation exception'
+      });
 
       return {
-        valid: false,
-        errors: [validationError],
-        warnings: [],
-        metadata: {
-          endpoint: context.endpoint,
-          method: context.method,
-          statusCode: context.statusCode,
-          responseTime: Date.now() - startTime,
-          timestamp: new Date().toISOString(),
-          validatedAt: new Date(),
-          rulesApplied: ['error-handler']
-        }
+        isValid: false,
+        errors,
+        endpoint,
+        method,
+        statusCode: response.status,
+        timestamp: new Date().toISOString()
       };
     }
   }
 
-  private async validateAgainstSpec(context: ValidationContext): Promise<{ errors: ValidationError[], warnings: ValidationWarning[] }> {
+  private async validateAgainstSpec(
+    response: Response, 
+    endpoint: string, 
+    method: string
+  ): Promise<ValidationError[]> {
     const errors: ValidationError[] = [];
-    const warnings: ValidationWarning[] = [];
-
-    // Placeholder for OpenAPI validation logic
-    // This would integrate with a library like ajv-openapi or similar
+    const pathItem = this.spec.paths[endpoint];
     
-    return { errors, warnings };
+    if (!pathItem) {
+      errors.push({
+        type: 'path_not_found',
+        message: `Path '${endpoint}' not found in OpenAPI specification`,
+        path: endpoint,
+        expected: 'valid path',
+        actual: endpoint
+      });
+      return errors;
+    }
+
+    const operation = pathItem[method.toLowerCase()];
+    if (!operation) {
+      errors.push({
+        type: 'method_not_allowed',
+        message: `Method '${method}' not allowed for path '${endpoint}'`,
+        path: endpoint,
+        expected: Object.keys(pathItem).join(', '),
+        actual: method
+      });
+      return errors;
+    }
+
+    const responseSpec = operation.responses[response.status.toString()] || 
+                        operation.responses.default;
+    
+    if (!responseSpec) {
+      errors.push({
+        type: 'status_code_invalid',
+        message: `Status code ${response.status} not defined in specification`,
+        path: endpoint,
+        expected: Object.keys(operation.responses).join(', '),
+        actual: response.status.toString()
+      });
+      return errors;
+    }
+
+    // Validate response headers
+    if (responseSpec.headers) {
+      const headerErrors = this.validateHeaders(response.headers, responseSpec.headers, endpoint);
+      errors.push(...headerErrors);
+    }
+
+    // Validate response body
+    if (responseSpec.content) {
+      const contentType = response.headers['content-type'] || response.headers['Content-Type'] || '';
+      const mediaTypeKey = this.findMatchingMediaType(contentType, Object.keys(responseSpec.content));
+      
+      if (!mediaTypeKey) {
+        errors.push({
+          type: 'content_type_invalid',
+          message: `Content-Type '${contentType}' not supported`,
+          path: endpoint,
+          expected: Object.keys(responseSpec.content).join(', '),
+          actual: contentType
+        });
+      } else {
+        const mediaType = responseSpec.content[mediaTypeKey];
+        if (mediaType.schema) {
+          const bodyErrors = this.validateResponseBody(response.body, mediaType.schema, endpoint);
+          errors.push(...bodyErrors);
+        }
+      }
+    }
+
+    return errors;
   }
 
-  private validateWithCustomRules(context: ValidationContext): { errors: ValidationError[], warnings: ValidationWarning[] } {
+  private findMatchingMediaType(contentType: string, supportedTypes: string[]): string | null {
+    // Handle cases where content-type might be undefined or empty
+    if (!contentType) {
+      return supportedTypes.includes('*/*') ? '*/*' : null;
+    }
+
+    // Extract base media type (ignore charset, boundary, etc.)
+    const baseType = contentType.split(';')[0].trim().toLowerCase();
+    
+    // Exact match
+    if (supportedTypes.includes(baseType)) {
+      return baseType;
+    }
+    
+    // Wildcard match
+    const wildcardMatch = supportedTypes.find(type => {
+      if (type.includes('*')) {
+        const pattern = type.replace('*', '.*');
+        return new RegExp(`^${pattern}$`).test(baseType);
+      }
+      return false;
+    });
+    
+    return wildcardMatch || null;
+  }
+
+  private validateHeaders(
+    actualHeaders: Record<string, string>,
+    expectedHeaders: Record<string, any>,
+    endpoint: string
+  ): ValidationError[] {
     const errors: ValidationError[] = [];
-    const warnings: ValidationWarning[] = [];
+    
+    for (const [headerName, headerSpec] of Object.entries(expectedHeaders)) {
+      const actualValue = actualHeaders[headerName] || actualHeaders[headerName.toLowerCase()];
+      
+      if (headerSpec.required && !actualValue) {
+        errors.push({
+          type: 'header_missing',
+          message: `Required header '${headerName}' is missing`,
+          path: `${endpoint}#headers.${headerName}`,
+          expected: 'header present',
+          actual: 'header missing'
+        });
+      }
+      
+      if (actualValue && headerSpec.schema) {
+        const headerErrors = this.validateValue(actualValue, headerSpec.schema, `${endpoint}#headers.${headerName}`);
+        errors.push(...headerErrors);
+      }
+    }
+    
+    return errors;
+  }
 
-    for (const rule of this.options.customRules) {
-      if (!rule.enabled) continue;
+  private validateResponseBody(body: any, schema: any, endpoint: string): ValidationError[] {
+    return this.validateValue(body, schema, `${endpoint}#body`);
+  }
 
-      try {
-        const ruleResult = rule.condition(context.response, context);
-        
-        if (!ruleResult) {
-          const issue = {
-            code: rule.id,
-            message: rule.message(context),
-            path: context.endpoint,
-            context: { rule: rule.name }
-          };
-
-          if (rule.severity === 'error' || rule.severity === 'critical') {
-            errors.push({ ...issue, severity: rule.severity as 'error' | 'critical' });
-          } else {
-            warnings.push(issue);
+  private validateValue(value: any, schema: any, path: string): ValidationError[] {
+    const errors: ValidationError[] = [];
+    
+    // Handle null/undefined values
+    if (value === null || value === undefined) {
+      if (schema.nullable || schema.type === 'null') {
+        return errors;
+      }
+      errors.push({
+        type: 'value_null',
+        message: `Value at '${path}' is null but schema doesn't allow null`,
+        path,
+        expected: schema.type || 'non-null value',
+        actual: 'null'
+      });
+      return errors;
+    }
+    
+    // Type validation with better error handling
+    if (schema.type) {
+      const actualType = Array.isArray(value) ? 'array' : typeof value;
+      const expectedTypes = Array.isArray(schema.type) ? schema.type : [schema.type];
+      
+      if (!expectedTypes.includes(actualType)) {
+        errors.push({
+          type: 'type_mismatch',
+          message: `Type mismatch at '${path}'`,
+          path,
+          expected: expectedTypes.join(' | '),
+          actual: actualType
+        });
+        return errors; // Don't continue validation if type is wrong
+      }
+    }
+    
+    // Object validation
+    if (schema.type === 'object' && typeof value === 'object' && !Array.isArray(value)) {
+      if (schema.required) {
+        for (const requiredProp of schema.required) {
+          if (!(requiredProp in value)) {
+            errors.push({
+              type: 'property_missing',
+              message: `Required property '${requiredProp}' is missing`,
+              path: `${path}.${requiredProp}`,
+              expected: 'property present',
+              actual: 'property missing'
+            });
           }
         }
-      } catch (error) {
+      }
+      
+      if (schema.properties) {
+        for (const [propName, propSchema] of Object.entries(schema.properties)) {
+          if (propName in value) {
+            const propErrors = this.validateValue(value[propName], propSchema, `${path}.${propName}`);
+            errors.push(...propErrors);
+          }
+        }
+      }
+    }
+    
+    // Array validation
+    if (schema.type === 'array' && Array.isArray(value)) {
+      if (schema.items) {
+        value.forEach((item, index) => {
+          const itemErrors = this.validateValue(item, schema.items, `${path}[${index}]`);
+          errors.push(...itemErrors);
+        });
+      }
+      
+      if (schema.minItems !== undefined && value.length < schema.minItems) {
         errors.push({
-          code: 'RULE_EXECUTION_ERROR',
-          message: `Failed to execute rule '${rule.name}': ${error instanceof Error ? error.message : 'Unknown error'}`,
-          severity: 'error',
-          context: { rule: rule.name, error: String(error) }
+          type: 'array_too_short',
+          message: `Array at '${path}' has ${value.length} items, minimum is ${schema.minItems}`,
+          path,
+          expected: `>= ${schema.minItems} items`,
+          actual: `${value.length} items`
+        });
+      }
+      
+      if (schema.maxItems !== undefined && value.length > schema.maxItems) {
+        errors.push({
+          type: 'array_too_long',
+          message: `Array at '${path}' has ${value.length} items, maximum is ${schema.maxItems}`,
+          path,
+          expected: `<= ${schema.maxItems} items`,
+          actual: `${value.length} items`
         });
       }
     }
-
-    return { errors, warnings };
+    
+    return errors;
   }
 
-  private validateResponseStructure(context: ValidationContext): { errors: ValidationError[], warnings: ValidationWarning[] } {
+  private async validateCustomRules(
+    response: Response, 
+    endpoint: string, 
+    method: string
+  ): Promise<ValidationError[]> {
     const errors: ValidationError[] = [];
-    const warnings: ValidationWarning[] = [];
-
-    // Basic response validation
-    if (context.response === null || context.response === undefined) {
-      errors.push({
-        code: 'EMPTY_RESPONSE',
-        message: 'Response body is empty or undefined',
-        severity: 'error',
-        suggestion: 'Ensure the API returns a valid response body'
-      });
+    
+    for (const rule of this.customRules) {
+      try {
+        const result = await rule.validate(response, endpoint, method);
+        if (!result.isValid) {
+          errors.push(...result.errors);
+        }
+      } catch (error) {
+        errors.push({
+          type: 'custom_rule_error',
+          message: `Custom rule '${rule.name}' failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+          path: endpoint,
+          expected: 'rule to execute successfully',
+          actual: 'rule execution failed'
+        });
+      }
     }
-
-    // Status code validation
-    if (context.statusCode < 100 || context.statusCode >= 600) {
-      errors.push({
-        code: 'INVALID_STATUS_CODE',
-        message: `Invalid HTTP status code: ${context.statusCode}`,
-        severity: 'error'
-      });
-    }
-
-    return { errors, warnings };
-  }
-
-  setOptions(options: Partial<ValidationOptions>): void {
-    this.options = { ...this.options, ...options };
-  }
-
-  setSpec(spec: OpenAPISpec): void {
-    this.spec = spec;
+    
+    return errors;
   }
 }
