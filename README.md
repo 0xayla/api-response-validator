@@ -2,20 +2,6 @@
 
 CLI tool for validating API responses against OpenAPI specifications and custom rules
 
-## Installation
+## Updates
 
-```bash
-npm install
-```
-
-## Usage
-
-```bash
-npx ts-node src/index.ts
-```
-
-## Features
-
-- OpenAPI spec validation
-- Custom validation rules
-- Batch endpoint testing
+Commit 14
