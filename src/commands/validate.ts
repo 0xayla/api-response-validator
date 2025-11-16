@@ -1,111 +1,151 @@
 import { Command } from 'commander';
-import { HttpClient } from '../http/client';
-import { OpenApiParser } from '../parsers/openapi-parser';
-import { RuleParser } from '../parsers/rule-parser';
 import { ResponseValidator } from '../validators/response-validator';
+import { OpenAPIParser } from '../parsers/openapi-parser';
+import { RuleParser } from '../parsers/rule-parser';
+import { HttpClient } from '../http/client';
 import { ValidationResult } from '../types/validation';
 
-export interface ValidateOptions {
-  url: string;
-  spec: string;
-  rules?: string;
-  method: string;
-  headers?: string;
-  data?: string;
-  timeout: string;
-  verbose?: boolean;
-}
-
-export async function validateCommand(options: ValidateOptions): Promise<void> {
-  try {
-    const { url, spec, rules, method, headers, data, timeout, verbose } = options;
-
-    if (verbose) {
-      console.log(`Validating endpoint: ${method.toUpperCase()} ${url}`);
-      console.log(`Using OpenAPI spec: ${spec}`);
-      if (rules) console.log(`Using custom rules: ${rules}`);
-    }
-
-    // Parse OpenAPI specification
-    const openApiParser = new OpenApiParser();
-    const apiSpec = await openApiParser.parse(spec);
-
-    // Parse custom rules if provided
-    let customRules = undefined;
-    if (rules) {
-      const ruleParser = new RuleParser();
-      customRules = await ruleParser.parse(rules);
-    }
-
-    // Prepare request headers
-    let requestHeaders = {};
-    if (headers) {
+export function createValidateCommand(): Command {
+  const command = new Command('validate');
+  
+  command
+    .description('Validate API response against OpenAPI spec and custom rules')
+    .requiredOption('-u, --url <url>', 'API endpoint URL to validate')
+    .option('-s, --spec <path>', 'Path to OpenAPI specification file')
+    .option('-r, --rules <path>', 'Path to custom validation rules file')
+    .option('-m, --method <method>', 'HTTP method', 'GET')
+    .option('-h, --headers <headers>', 'Request headers as JSON string')
+    .option('-d, --data <data>', 'Request body data as JSON string')
+    .option('-v, --verbose', 'Show detailed validation results')
+    .option('--timeout <ms>', 'Request timeout in milliseconds', '5000')
+    .action(async (options) => {
       try {
-        requestHeaders = JSON.parse(headers);
+        await validateEndpoint(options);
       } catch (error) {
-        console.error('Error parsing headers JSON:', error);
+        console.error('\x1b[31mValidation failed:\x1b[0m', error instanceof Error ? error.message : 'Unknown error');
         process.exit(1);
       }
-    }
-
-    // Prepare request data
-    let requestData = undefined;
-    if (data) {
-      try {
-        requestData = JSON.parse(data);
-      } catch (error) {
-        console.error('Error parsing request data JSON:', error);
-        process.exit(1);
-      }
-    }
-
-    // Make HTTP request
-    const httpClient = new HttpClient({ timeout: parseInt(timeout) });
-    const response = await httpClient.request({
-      url,
-      method: method as any,
-      headers: requestHeaders,
-      data: requestData
     });
 
-    if (verbose) {
-      console.log(`Response status: ${response.status}`);
-      console.log(`Response headers:`, response.headers);
+  return command;
+}
+
+async function validateEndpoint(options: any): Promise<void> {
+  const { url, spec, rules, method, headers, data, verbose, timeout } = options;
+
+  if (!spec && !rules) {
+    throw new Error('At least one of --spec or --rules must be provided');
+  }
+
+  console.log(`\x1b[36mValidating:\x1b[0m ${method} ${url}`);
+
+  // Parse headers and data
+  let parsedHeaders: Record<string, string> = {};
+  let parsedData: any = null;
+
+  if (headers) {
+    try {
+      parsedHeaders = JSON.parse(headers);
+    } catch (error) {
+      throw new Error('Invalid headers JSON format');
     }
+  }
 
-    // Validate response
-    const validator = new ResponseValidator(apiSpec, customRules);
-    const result: ValidationResult = await validator.validate(url, method, response);
+  if (data) {
+    try {
+      parsedData = JSON.parse(data);
+    } catch (error) {
+      throw new Error('Invalid data JSON format');
+    }
+  }
 
-    // Output results
-    console.log('\n=== Validation Results ===');
-    console.log(`Status: ${result.valid ? '✓ VALID' : '✗ INVALID'}`);
-    
-    if (result.errors.length > 0) {
-      console.log('\nErrors:');
-      result.errors.forEach((error, index) => {
-        console.log(`  ${index + 1}. ${error.message}`);
-        if (verbose && error.path) {
-          console.log(`     Path: ${error.path}`);
-        }
+  // Make HTTP request
+  const client = new HttpClient({ timeout: parseInt(timeout) });
+  const response = await client.request({
+    url,
+    method: method.toUpperCase(),
+    headers: parsedHeaders,
+    data: parsedData
+  });
+
+  console.log(`\x1b[32mResponse received:\x1b[0m ${response.status} ${response.statusText}`);
+
+  // Initialize validator
+  const validator = new ResponseValidator();
+  let validationResults: ValidationResult[] = [];
+
+  // Validate against OpenAPI spec
+  if (spec) {
+    try {
+      const parser = new OpenAPIParser();
+      const specData = await parser.parse(spec);
+      const specResult = await validator.validateAgainstSpec(response, specData, {
+        method: method.toUpperCase(),
+        path: new URL(url).pathname
       });
+      validationResults.push(specResult);
+      
+      if (verbose) {
+        console.log('\n\x1b[34mOpenAPI Validation:\x1b[0m');
+        displayValidationResult(specResult);
+      }
+    } catch (error) {
+      throw new Error(`Failed to validate against OpenAPI spec: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
+  }
 
-    if (result.warnings.length > 0) {
-      console.log('\nWarnings:');
-      result.warnings.forEach((warning, index) => {
-        console.log(`  ${index + 1}. ${warning.message}`);
-        if (verbose && warning.path) {
-          console.log(`     Path: ${warning.path}`);
-        }
-      });
+  // Validate against custom rules
+  if (rules) {
+    try {
+      const ruleParser = new RuleParser();
+      const customRules = await ruleParser.parse(rules);
+      const rulesResult = await validator.validateAgainstRules(response, customRules);
+      validationResults.push(rulesResult);
+      
+      if (verbose) {
+        console.log('\n\x1b[34mCustom Rules Validation:\x1b[0m');
+        displayValidationResult(rulesResult);
+      }
+    } catch (error) {
+      throw new Error(`Failed to validate against custom rules: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
+  }
 
-    // Exit with appropriate code
-    process.exit(result.valid ? 0 : 1);
+  // Display summary
+  displaySummary(validationResults);
 
-  } catch (error) {
-    console.error('Validation failed:', error);
+  // Exit with error code if validation failed
+  const hasErrors = validationResults.some(result => !result.valid);
+  if (hasErrors) {
     process.exit(1);
+  }
+}
+
+function displayValidationResult(result: ValidationResult): void {
+  if (result.valid) {
+    console.log('  \x1b[32m✓ Valid\x1b[0m');
+  } else {
+    console.log('  \x1b[31m✗ Invalid\x1b[0m');
+    result.errors.forEach(error => {
+      console.log(`    - ${error.message}`);
+      if (error.path) {
+        console.log(`      Path: ${error.path}`);
+      }
+    });
+  }
+}
+
+function displaySummary(results: ValidationResult[]): void {
+  console.log('\n\x1b[1mValidation Summary:\x1b[0m');
+  
+  const totalErrors = results.reduce((sum, result) => sum + result.errors.length, 0);
+  const validResults = results.filter(result => result.valid).length;
+  const totalResults = results.length;
+
+  if (totalErrors === 0) {
+    console.log(`\x1b[32m✓ All validations passed (${validResults}/${totalResults})\x1b[0m`);
+  } else {
+    console.log(`\x1b[31m✗ Validation failed with ${totalErrors} error(s)\x1b[0m`);
+    console.log(`  Valid: ${validResults}/${totalResults}`);
   }
 }
