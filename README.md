@@ -4,4 +4,4 @@ CLI tool for validating API responses against OpenAPI specifications and custom 
 
 ## Updates
 
-Commit 14
+Commit 16
