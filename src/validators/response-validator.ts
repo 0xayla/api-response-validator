@@ -1,309 +1,237 @@
-import { Response } from '../http/types';
-import { ValidationRule, ValidationResult, ValidationError } from '../types/validation';
-import { OpenAPISpec } from '../parsers/openapi-parser';
+import { OpenAPIV3 } from 'openapi-types';
+import { ValidationResult, ValidationRule, ResponseData } from '../types/validation';
+import { ValidationError } from '../utils/errors';
+import { Logger } from '../utils/logger';
 
 export class ResponseValidator {
-  private spec: OpenAPISpec;
-  private customRules: ValidationRule[];
+  private logger: Logger;
 
-  constructor(spec: OpenAPISpec, customRules: ValidationRule[] = []) {
-    this.spec = spec;
-    this.customRules = customRules;
+  constructor(logger: Logger) {
+    this.logger = logger;
   }
 
-  async validate(response: Response, endpoint: string, method: string): Promise<ValidationResult> {
-    const errors: ValidationError[] = [];
-    
+  async validateResponse(
+    response: ResponseData,
+    spec: OpenAPIV3.Document,
+    endpoint: string,
+    method: string,
+    customRules?: ValidationRule[]
+  ): Promise<ValidationResult> {
+    const result: ValidationResult = {
+      valid: true,
+      errors: [],
+      warnings: []
+    };
+
     try {
       // Validate against OpenAPI spec
-      const specErrors = await this.validateAgainstSpec(response, endpoint, method);
-      errors.push(...specErrors);
+      await this.validateAgainstSpec(response, spec, endpoint, method, result);
+      
+      // Apply custom validation rules
+      if (customRules) {
+        await this.applyCustomRules(response, customRules, result);
+      }
 
-      // Validate against custom rules
-      const customErrors = await this.validateCustomRules(response, endpoint, method);
-      errors.push(...customErrors);
-
-      return {
-        isValid: errors.length === 0,
-        errors,
-        endpoint,
-        method,
-        statusCode: response.status,
-        timestamp: new Date().toISOString()
-      };
+      result.valid = result.errors.length === 0;
+      
     } catch (error) {
-      errors.push({
-        type: 'validation_error',
-        message: `Validation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        path: endpoint,
-        expected: 'valid response',
-        actual: 'validation exception'
+      this.logger.error('Validation failed', error);
+      result.valid = false;
+      result.errors.push({
+        message: `Validation error: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        path: '',
+        code: 'VALIDATION_ERROR'
       });
-
-      return {
-        isValid: false,
-        errors,
-        endpoint,
-        method,
-        statusCode: response.status,
-        timestamp: new Date().toISOString()
-      };
     }
+
+    return result;
   }
 
   private async validateAgainstSpec(
-    response: Response, 
-    endpoint: string, 
-    method: string
-  ): Promise<ValidationError[]> {
-    const errors: ValidationError[] = [];
-    const pathItem = this.spec.paths[endpoint];
+    response: ResponseData,
+    spec: OpenAPIV3.Document,
+    endpoint: string,
+    method: string,
+    result: ValidationResult
+  ): Promise<void> {
+    const normalizedPath = this.normalizePath(endpoint, spec);
+    const pathItem = spec.paths?.[normalizedPath];
     
     if (!pathItem) {
-      errors.push({
-        type: 'path_not_found',
-        message: `Path '${endpoint}' not found in OpenAPI specification`,
+      result.errors.push({
+        message: `Path not found in OpenAPI spec: ${endpoint}`,
         path: endpoint,
-        expected: 'valid path',
-        actual: endpoint
+        code: 'PATH_NOT_FOUND'
       });
-      return errors;
+      return;
     }
 
-    const operation = pathItem[method.toLowerCase()];
+    const operation = pathItem[method.toLowerCase() as keyof OpenAPIV3.PathItemObject] as OpenAPIV3.OperationObject;
     if (!operation) {
-      errors.push({
-        type: 'method_not_allowed',
-        message: `Method '${method}' not allowed for path '${endpoint}'`,
+      result.errors.push({
+        message: `Method ${method} not allowed for path ${endpoint}`,
         path: endpoint,
-        expected: Object.keys(pathItem).join(', '),
-        actual: method
+        code: 'METHOD_NOT_ALLOWED'
       });
-      return errors;
+      return;
     }
 
-    const responseSpec = operation.responses[response.status.toString()] || 
-                        operation.responses.default;
+    const responseSpec = operation.responses?.[response.status.toString()] || 
+                        operation.responses?.['default'];
     
     if (!responseSpec) {
-      errors.push({
-        type: 'status_code_invalid',
-        message: `Status code ${response.status} not defined in specification`,
+      result.warnings.push({
+        message: `Response status ${response.status} not defined in spec`,
         path: endpoint,
-        expected: Object.keys(operation.responses).join(', '),
-        actual: response.status.toString()
+        code: 'UNDEFINED_STATUS'
       });
-      return errors;
+      return;
     }
 
-    // Validate response headers
-    if (responseSpec.headers) {
-      const headerErrors = this.validateHeaders(response.headers, responseSpec.headers, endpoint);
-      errors.push(...headerErrors);
-    }
-
-    // Validate response body
-    if (responseSpec.content) {
-      const contentType = response.headers['content-type'] || response.headers['Content-Type'] || '';
-      const mediaTypeKey = this.findMatchingMediaType(contentType, Object.keys(responseSpec.content));
+    // Validate response schema if present
+    if ('content' in responseSpec && responseSpec.content) {
+      const contentType = this.getResponseContentType(response.headers);
+      const mediaType = responseSpec.content[contentType];
       
-      if (!mediaTypeKey) {
-        errors.push({
-          type: 'content_type_invalid',
-          message: `Content-Type '${contentType}' not supported`,
-          path: endpoint,
-          expected: Object.keys(responseSpec.content).join(', '),
-          actual: contentType
+      if (mediaType?.schema) {
+        this.validateSchema(response.data, mediaType.schema, result, 'response');
+      }
+    }
+  }
+
+  private normalizePath(endpoint: string, spec: OpenAPIV3.Document): string {
+    // Handle path parameters by finding the best match
+    const paths = Object.keys(spec.paths || {});
+    
+    // First try exact match
+    if (paths.includes(endpoint)) {
+      return endpoint;
+    }
+
+    // Try to match parameterized paths
+    const endpointSegments = endpoint.split('/').filter(Boolean);
+    
+    for (const specPath of paths) {
+      const specSegments = specPath.split('/').filter(Boolean);
+      
+      if (specSegments.length !== endpointSegments.length) {
+        continue;
+      }
+
+      let matches = true;
+      for (let i = 0; i < specSegments.length; i++) {
+        const specSegment = specSegments[i];
+        const endpointSegment = endpointSegments[i];
+        
+        // Skip parameter segments (enclosed in braces)
+        if (specSegment.startsWith('{') && specSegment.endsWith('}')) {
+          continue;
+        }
+        
+        if (specSegment !== endpointSegment) {
+          matches = false;
+          break;
+        }
+      }
+      
+      if (matches) {
+        return specPath;
+      }
+    }
+
+    return endpoint; // Return original if no match found
+  }
+
+  private getResponseContentType(headers: Record<string, string>): string {
+    const contentType = headers['content-type'] || headers['Content-Type'] || 'application/json';
+    return contentType.split(';')[0].trim(); // Remove charset if present
+  }
+
+  private validateSchema(
+    data: any,
+    schema: OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject,
+    result: ValidationResult,
+    path: string
+  ): void {
+    if ('$ref' in schema) {
+      // Handle reference objects - simplified for now
+      result.warnings.push({
+        message: `Reference schema validation not fully implemented: ${schema.$ref}`,
+        path,
+        code: 'REF_VALIDATION_LIMITED'
+      });
+      return;
+    }
+
+    const schemaObj = schema as OpenAPIV3.SchemaObject;
+    
+    // Basic type validation
+    if (schemaObj.type) {
+      const actualType = this.getJsonType(data);
+      if (schemaObj.type !== actualType && !(schemaObj.type === 'integer' && actualType === 'number')) {
+        result.errors.push({
+          message: `Type mismatch: expected ${schemaObj.type}, got ${actualType}`,
+          path,
+          code: 'TYPE_MISMATCH'
         });
-      } else {
-        const mediaType = responseSpec.content[mediaTypeKey];
-        if (mediaType.schema) {
-          const bodyErrors = this.validateResponseBody(response.body, mediaType.schema, endpoint);
-          errors.push(...bodyErrors);
+      }
+    }
+
+    // Validate required properties for objects
+    if (schemaObj.type === 'object' && schemaObj.required && typeof data === 'object' && data !== null) {
+      for (const requiredProp of schemaObj.required) {
+        if (!(requiredProp in data)) {
+          result.errors.push({
+            message: `Missing required property: ${requiredProp}`,
+            path: `${path}.${requiredProp}`,
+            code: 'MISSING_REQUIRED_PROPERTY'
+          });
         }
       }
     }
 
-    return errors;
-  }
-
-  private findMatchingMediaType(contentType: string, supportedTypes: string[]): string | null {
-    // Handle cases where content-type might be undefined or empty
-    if (!contentType) {
-      return supportedTypes.includes('*/*') ? '*/*' : null;
-    }
-
-    // Extract base media type (ignore charset, boundary, etc.)
-    const baseType = contentType.split(';')[0].trim().toLowerCase();
-    
-    // Exact match
-    if (supportedTypes.includes(baseType)) {
-      return baseType;
-    }
-    
-    // Wildcard match
-    const wildcardMatch = supportedTypes.find(type => {
-      if (type.includes('*')) {
-        const pattern = type.replace('*', '.*');
-        return new RegExp(`^${pattern}$`).test(baseType);
-      }
-      return false;
-    });
-    
-    return wildcardMatch || null;
-  }
-
-  private validateHeaders(
-    actualHeaders: Record<string, string>,
-    expectedHeaders: Record<string, any>,
-    endpoint: string
-  ): ValidationError[] {
-    const errors: ValidationError[] = [];
-    
-    for (const [headerName, headerSpec] of Object.entries(expectedHeaders)) {
-      const actualValue = actualHeaders[headerName] || actualHeaders[headerName.toLowerCase()];
-      
-      if (headerSpec.required && !actualValue) {
-        errors.push({
-          type: 'header_missing',
-          message: `Required header '${headerName}' is missing`,
-          path: `${endpoint}#headers.${headerName}`,
-          expected: 'header present',
-          actual: 'header missing'
-        });
-      }
-      
-      if (actualValue && headerSpec.schema) {
-        const headerErrors = this.validateValue(actualValue, headerSpec.schema, `${endpoint}#headers.${headerName}`);
-        errors.push(...headerErrors);
-      }
-    }
-    
-    return errors;
-  }
-
-  private validateResponseBody(body: any, schema: any, endpoint: string): ValidationError[] {
-    return this.validateValue(body, schema, `${endpoint}#body`);
-  }
-
-  private validateValue(value: any, schema: any, path: string): ValidationError[] {
-    const errors: ValidationError[] = [];
-    
-    // Handle null/undefined values
-    if (value === null || value === undefined) {
-      if (schema.nullable || schema.type === 'null') {
-        return errors;
-      }
-      errors.push({
-        type: 'value_null',
-        message: `Value at '${path}' is null but schema doesn't allow null`,
-        path,
-        expected: schema.type || 'non-null value',
-        actual: 'null'
+    // Validate array items
+    if (schemaObj.type === 'array' && Array.isArray(data) && schemaObj.items) {
+      data.forEach((item, index) => {
+        this.validateSchema(item, schemaObj.items!, result, `${path}[${index}]`);
       });
-      return errors;
     }
-    
-    // Type validation with better error handling
-    if (schema.type) {
-      const actualType = Array.isArray(value) ? 'array' : typeof value;
-      const expectedTypes = Array.isArray(schema.type) ? schema.type : [schema.type];
-      
-      if (!expectedTypes.includes(actualType)) {
-        errors.push({
-          type: 'type_mismatch',
-          message: `Type mismatch at '${path}'`,
-          path,
-          expected: expectedTypes.join(' | '),
-          actual: actualType
-        });
-        return errors; // Don't continue validation if type is wrong
-      }
+  }
+
+  private getJsonType(value: any): string {
+    if (value === null) return 'null';
+    if (Array.isArray(value)) return 'array';
+    if (typeof value === 'object') return 'object';
+    if (typeof value === 'number') {
+      return Number.isInteger(value) ? 'integer' : 'number';
     }
-    
-    // Object validation
-    if (schema.type === 'object' && typeof value === 'object' && !Array.isArray(value)) {
-      if (schema.required) {
-        for (const requiredProp of schema.required) {
-          if (!(requiredProp in value)) {
-            errors.push({
-              type: 'property_missing',
-              message: `Required property '${requiredProp}' is missing`,
-              path: `${path}.${requiredProp}`,
-              expected: 'property present',
-              actual: 'property missing'
+    return typeof value;
+  }
+
+  private async applyCustomRules(
+    response: ResponseData,
+    rules: ValidationRule[],
+    result: ValidationResult
+  ): Promise<void> {
+    for (const rule of rules) {
+      try {
+        if (typeof rule.validate === 'function') {
+          const ruleResult = await rule.validate(response);
+          if (!ruleResult.valid) {
+            result.errors.push({
+              message: ruleResult.message || `Custom rule failed: ${rule.name}`,
+              path: rule.path || '',
+              code: 'CUSTOM_RULE_FAILED'
             });
           }
         }
-      }
-      
-      if (schema.properties) {
-        for (const [propName, propSchema] of Object.entries(schema.properties)) {
-          if (propName in value) {
-            const propErrors = this.validateValue(value[propName], propSchema, `${path}.${propName}`);
-            errors.push(...propErrors);
-          }
-        }
-      }
-    }
-    
-    // Array validation
-    if (schema.type === 'array' && Array.isArray(value)) {
-      if (schema.items) {
-        value.forEach((item, index) => {
-          const itemErrors = this.validateValue(item, schema.items, `${path}[${index}]`);
-          errors.push(...itemErrors);
-        });
-      }
-      
-      if (schema.minItems !== undefined && value.length < schema.minItems) {
-        errors.push({
-          type: 'array_too_short',
-          message: `Array at '${path}' has ${value.length} items, minimum is ${schema.minItems}`,
-          path,
-          expected: `>= ${schema.minItems} items`,
-          actual: `${value.length} items`
-        });
-      }
-      
-      if (schema.maxItems !== undefined && value.length > schema.maxItems) {
-        errors.push({
-          type: 'array_too_long',
-          message: `Array at '${path}' has ${value.length} items, maximum is ${schema.maxItems}`,
-          path,
-          expected: `<= ${schema.maxItems} items`,
-          actual: `${value.length} items`
-        });
-      }
-    }
-    
-    return errors;
-  }
-
-  private async validateCustomRules(
-    response: Response, 
-    endpoint: string, 
-    method: string
-  ): Promise<ValidationError[]> {
-    const errors: ValidationError[] = [];
-    
-    for (const rule of this.customRules) {
-      try {
-        const result = await rule.validate(response, endpoint, method);
-        if (!result.isValid) {
-          errors.push(...result.errors);
-        }
       } catch (error) {
-        errors.push({
-          type: 'custom_rule_error',
-          message: `Custom rule '${rule.name}' failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
-          path: endpoint,
-          expected: 'rule to execute successfully',
-          actual: 'rule execution failed'
+        result.errors.push({
+          message: `Custom rule error: ${error instanceof Error ? error.message : 'Unknown error'}`,
+          path: rule.path || '',
+          code: 'CUSTOM_RULE_ERROR'
         });
       }
     }
-    
-    return errors;
   }
 }
